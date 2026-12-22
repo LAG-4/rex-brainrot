@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""Brainrot panes for Rex: gameplay and YouTube videos beside your terminal.
+
+  ./brainrot                         Subway Surfers gameplay on the right
+  ./brainrot subway minecraft        stack several feeds on the right
+  ./brainrot "https://youtu.be/..."  stream any YouTube video (quote the link)
+  ./brainrot toggle [FEED ...]       close the panes if open, else open them
+  ./brainrot get                     save the subway and minecraft clips for offline use
+  ./brainrot ~/Movies/anything.mp4   any video file works as a feed
+  ./brainrot stop                    close every brainrot pane
+  ./brainrot play FEED               play in the current terminal
+
+Videos: click the pane, then space pause, m sound, q quit
+There is also a feed called surf, a small playable runner (arrows and space).
+"""
+import argparse, base64, fcntl, json, mmap, os, select, shutil, signal, struct
+import subprocess, sys, termios, time, tty
+import _posixshmem  # what multiprocessing.shared_memory uses, minus its cleanup tracker
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+CLIPS = ROOT / "clips"
+LABEL = "brainrot"
+# Uploaded by their channels as "no copyright" gameplay. (url, first and last second)
+STARTERS = {
+    "subway": ("https://www.youtube.com/watch?v=Hy3p8Tg8bBo", (60, 240)),
+    "minecraft": ("https://www.youtube.com/watch?v=7yl7Wc1dtWc", (60, 240)),
+}
+
+
+def is_url(feed):
+    return str(feed).startswith(("https://", "http://"))
+
+
+def yt_dlp():
+    if shutil.which("yt-dlp"):
+        return ["yt-dlp"]
+    if shutil.which("uvx"):
+        return ["uvx", "yt-dlp"]
+    raise RuntimeError("YouTube videos need yt-dlp. Try: brew install yt-dlp")
+
+
+def resolve(url):
+    """Direct video and audio stream addresses for a video page. They expire after hours."""
+    done = subprocess.run(
+        [*yt_dlp(), "-q", "--no-warnings", "--no-playlist", "-g",
+         "-f", "bv*[height<=1280][vcodec^=avc1][protocol=https]+ba[ext=m4a]/b", "--", url],
+        capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    links = done.stdout.split()
+    if not links:
+        raise RuntimeError(f"Can't stream {url}\n{done.stderr.strip()}")
+    return links[0], links[-1]
+
+
+def find_feed(name):
+    """Where to play a feed from, and the second to start at."""
+    if is_url(name):
+        return name, 0
+    for path in (CLIPS / f"{name}.mp4", Path(name).expanduser()):
+        if path.is_file():
+            return str(path.resolve()), 0
+    if name in STARTERS:
+        url, (start, _) = STARTERS[name]
+        return url, start
+    sys.exit(f"No feed called {name!r}. Use subway, minecraft, surf, a video link or a video file.")
+
+
+def build_game():
+    source, binary = ROOT / "surf.c", ROOT / "build" / "surf"
+    if not binary.exists() or binary.stat().st_mtime < source.stat().st_mtime:
+        binary.parent.mkdir(exist_ok=True)
+        fresh = binary.with_suffix(".new")  # replace, so running games keep their copy
+        subprocess.run(["cc", "-O3", "-ffast-math", "-o", str(fresh), str(source), "-lm"], check=True)
+        fresh.replace(binary)
+    return str(binary)
+
+
+def player_command(feed, fps, sound):
+    if feed == "surf":
+        return [build_game()]
+    source, start = find_feed(feed)
+    command = [sys.executable, str(ROOT / "brainrot"), "play", source,
+               "--fps", str(fps), "--start", str(start)]
+    return command + ["--sound"] if sound else command
+
+
+# ---- Rex panes ----
+
+def rex(*args):
+    places = [
+        os.environ.get("REX_BIN_DIR"),
+        Path.home() / "Library/Application Support/com.superlogical.rex/RexServer"
+        "/Versions/Current/Rex Server.app/Contents/MacOS",
+    ]
+    binary = shutil.which("rex") or next(
+        (str(Path(p) / "rex") for p in places if p and (Path(p) / "rex").exists()), None)
+    if not binary:
+        sys.exit("Can't find the rex command.")
+    done = subprocess.run([binary, *args], capture_output=True, text=True)
+    if done.returncode:
+        sys.exit(done.stderr.strip() or f"rex {args[0]} failed")
+    return done.stdout
+
+
+def open_panes(feeds, width, fps, sound):
+    here = os.environ.get("REX_BLOCK")
+    if not here:
+        sys.exit("Run this from a terminal inside Rex.")
+    commands = [player_command(f, fps, sound and i == 0) for i, f in enumerate(feeds)]
+    target, side, ratio = here, "right", width
+    for i, command in enumerate(commands):
+        made = json.loads(rex("split", "-b", target, f"--split={side}", "--ratio", str(ratio),
+                              "--label", LABEL, "--focus=false", "--json", "--", *command))
+        target = next(b for b in made["block_ids"] if b != target)
+        side = "below"
+        left = len(commands) - i - 1          # feeds still to fit under this one
+        ratio = round(100 * left / (left + 1)) or 50
+
+
+def stop_panes():
+    """Close the brainrot panes in this session and return how many there were."""
+    blocks = json.loads(rex("block", "ls", "--json"))["blocks"]
+    ids = [b["block_id"] for b in blocks if b.get("label") == LABEL]
+    if ids:
+        rex("block", "close", *ids)
+    return len(ids)
+
+
+# ---- Player ----
+
+class Player:
+    MAX_HEIGHT = 1280  # pixels; the terminal scales the picture up to fill the pane
+
+    def __init__(self, path, fps, sound, start=0):
+        self.path, self.fps, self.sound = str(path), fps, sound
+        self.video_source = self.audio_source = self.path
+        self.position = float(start)
+        self.paused = self.resized = False
+        self.decoder = self.audio = None
+        self.sent = []
+
+    def measure(self):
+        rows, cols, w, h = struct.unpack(
+            "HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8))
+        self.rows, self.cols = max(rows, 1), max(cols, 1)
+        w, h = w or cols * 8, h or rows * 16
+        scale = min(1, self.MAX_HEIGHT / h, self.MAX_HEIGHT / w)
+        self.w, self.h = max(2, int(w * scale)), max(2, int(h * scale))
+
+    def locate(self):
+        if is_url(self.path):
+            write(b"\x1b[H\x1b[2mloading video...\x1b[0m")
+            self.video_source, self.audio_source = resolve(self.path)
+
+    def start(self):
+        self.halt()
+        fill = (f"fps={self.fps},scale={self.w}:{self.h}:"
+                f"force_original_aspect_ratio=increase,crop={self.w}:{self.h}")
+        self.decoder = subprocess.Popen(
+            ["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{self.position:.3f}", "-i", self.video_source,
+             "-an", "-vf", fill, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if self.sound and not self.paused:
+            self.audio = subprocess.Popen(
+                ["ffplay", "-v", "quiet", "-nodisp", "-autoexit", "-vn",
+                 "-ss", f"{self.position:.3f}", self.audio_source],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def halt(self):
+        for process in (self.decoder, self.audio):
+            if process:
+                process.kill()
+                process.wait()
+                if process.stdout:
+                    process.stdout.close()
+        self.decoder = self.audio = None
+
+    def draw(self, frame, number):
+        # Kitty graphics over shared memory: the terminal reads and unlinks each frame.
+        name = f"/br{os.getpid()}_{number}"
+        fd = _posixshmem.shm_open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR, mode=0o600)
+        try:
+            os.ftruncate(fd, len(frame))
+            with mmap.mmap(fd, len(frame)) as memory:
+                memory[:] = frame
+        finally:
+            os.close(fd)
+        self.sent.append(name)
+        if len(self.sent) > 30:
+            self.unlink(self.sent.pop(0))
+        write(b"\x1b[?2026h\x1b[H\x1b_Ga=T,q=2,i=1,p=1,C=1,f=24,t=s,"
+              + f"s={self.w},v={self.h},c={self.cols},r={self.rows};".encode()
+              + base64.b64encode(name.encode()) + b"\x1b\\\x1b[?2026l")
+
+    @staticmethod
+    def unlink(name):
+        try:  # Only still there if the terminal never read it
+            _posixshmem.shm_unlink(name)
+        except FileNotFoundError:
+            pass
+
+    def key(self, wait):
+        if not select.select([0], [], [], max(0, wait))[0]:
+            return None
+        return os.read(0, 64) or b"q"
+
+    def run(self):
+        signal.signal(signal.SIGWINCH, lambda *_: setattr(self, "resized", True))
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, lambda *_: sys.exit(0))
+        saved = termios.tcgetattr(0)
+        number = drawn = 0
+        try:
+            tty.setcbreak(0)
+            write(b"\x1b[?1049h\x1b[?25l\x1b[2J")
+            self.measure()
+            self.locate()
+            self.start()
+            due = time.monotonic()
+            while True:
+                pressed = self.key(0.2 if self.paused else due - time.monotonic())
+                if pressed in (b"q", b"\x03"):
+                    return
+                if pressed == b" ":
+                    self.paused = not self.paused
+                if pressed == b"m":
+                    self.sound = not self.sound
+                if self.resized or pressed in (b" ", b"m"):
+                    self.resized = False
+                    self.measure()
+                    self.start()
+                    drawn, due = 0, time.monotonic()
+                elif self.paused or time.monotonic() < due:
+                    continue
+                size = self.w * self.h * 3
+                frame = self.decoder.stdout.read(size)
+                if len(frame) < size:       # end of clip: loop
+                    if not drawn and self.position == 0:
+                        raise RuntimeError(f"ffmpeg can't play {self.path}")
+                    if drawn and is_url(self.path):
+                        self.locate()       # maybe an expired link: carry on from here
+                    else:
+                        self.position = 0.0
+                    drawn = 0
+                    self.start()
+                    continue
+                self.draw(frame, number)
+                number += 1
+                drawn += 1
+                self.position += 1 / self.fps
+                due = max(due + 1 / self.fps, time.monotonic() - 0.25)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.halt()
+            write(b"\x1b_Ga=d,d=A,q=2\x1b\\\x1b[?25h\x1b[?1049l")
+            termios.tcsetattr(0, termios.TCSANOW, saved)
+            for name in self.sent:
+                self.unlink(name)
+
+
+def write(data):
+    while data:
+        data = data[os.write(1, data):]
+
+
+def get():
+    CLIPS.mkdir(exist_ok=True)
+    jobs = {}
+    for name, (url, (start, end)) in STARTERS.items():
+        if (CLIPS / f"{name}.mp4").exists():
+            print(f"{name}: already here")
+            continue
+        print(f"{name}: downloading (a minute or two)")
+        jobs[name] = subprocess.Popen(
+            [*yt_dlp(), "-q", "-f", "bv*[height<=1280][vcodec^=avc1]+ba[ext=m4a]/b[ext=mp4]",
+             "--download-sections", f"*{start}-{end}", "--merge-output-format", "mp4",
+             "--downloader-args", "ffmpeg:-v error -nostats",
+             "-o", str(CLIPS / f"{name}.%(ext)s"), url], stdin=subprocess.DEVNULL)
+    failed = [name for name, job in jobs.items() if job.wait()]
+    if failed:
+        sys.exit(f"Download failed: {', '.join(failed)}")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("feeds", nargs="*", default=["subway"])
+    parser.add_argument("--width", type=int, default=32, help="percent of the window (default 32)")
+    parser.add_argument("--fps", type=int, default=30)
+    parser.add_argument("--start", type=float, default=0, help="second to start a video at")
+    parser.add_argument("--sound", action="store_true", help="play the first feed's audio")
+    args = parser.parse_args()
+    command, rest = args.feeds[0], args.feeds[1:]
+    if command == "get":
+        get()
+    elif command == "stop":
+        print(f"Closed {stop_panes()} brainrot pane(s).")
+    elif command == "toggle":
+        if not stop_panes():
+            open_panes(rest or ["subway"], args.width, args.fps, args.sound)
+    elif command == "play":
+        play(rest[0] if rest else "subway", args)
+    else:
+        open_panes(args.feeds, args.width, args.fps, args.sound)
+
+
+def play(feed, args):
+    if feed == "surf":
+        os.execv(build_game(), ["surf"])
+    source, start = find_feed(feed)
+    try:
+        if not shutil.which("ffmpeg"):
+            raise RuntimeError("Videos need ffmpeg. Try: brew install ffmpeg")
+        Player(source, args.fps, args.sound, args.start or start).run()
+    except RuntimeError as problem:
+        print(problem)
+        if "REX_BLOCK" in os.environ:  # the pane closes when we exit
+            input("Press Enter to close.")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

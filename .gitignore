@@ -1,0 +1,5 @@
+clips/
+build/
+shots/
+__pycache__/
+.DS_Store
