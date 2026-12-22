@@ -41,15 +41,18 @@ def yt_dlp():
 
 
 def resolve(url):
-    """Direct video and audio stream addresses for a video page. They expire after hours."""
+    """Direct video and audio stream links for a video page, and its length.
+
+    The links expire after some hours, and now and then one is dead on arrival."""
     done = subprocess.run(
-        [*yt_dlp(), "-q", "--no-warnings", "--no-playlist", "-g",
+        [*yt_dlp(), "-q", "--no-warnings", "--no-playlist",
+         "--print", "%(duration)s", "--print", "%(urls)s",
          "-f", "bv*[height<=1280][vcodec^=avc1][protocol=https]+ba[ext=m4a]/b", "--", url],
         capture_output=True, text=True, stdin=subprocess.DEVNULL)
-    links = done.stdout.split()
+    length, *links = done.stdout.split() or ["NA"]
     if not links:
         raise RuntimeError(f"Can't stream {url}\n{done.stderr.strip()}")
-    return links[0], links[-1]
+    return links[0], links[-1], float("inf") if length == "NA" else float(length)
 
 
 def find_feed(name):
@@ -134,6 +137,7 @@ class Player:
     def __init__(self, path, fps, sound, start=0):
         self.path, self.fps, self.sound = str(path), fps, sound
         self.video_source = self.audio_source = self.path
+        self.length = float("inf")
         self.position = float(start)
         self.paused = self.resized = False
         self.decoder = self.audio = None
@@ -150,7 +154,7 @@ class Player:
     def locate(self):
         if is_url(self.path):
             write(b"\x1b[H\x1b[2mloading video...\x1b[0m")
-            self.video_source, self.audio_source = resolve(self.path)
+            self.video_source, self.audio_source, self.length = resolve(self.path)
 
     def start(self):
         self.halt()
@@ -209,7 +213,7 @@ class Player:
         for sig in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, lambda *_: sys.exit(0))
         saved = termios.tcgetattr(0)
-        number = drawn = 0
+        number = drawn = failures = 0
         try:
             tty.setcbreak(0)
             write(b"\x1b[?1049h\x1b[?25l\x1b[2J")
@@ -234,15 +238,17 @@ class Player:
                     continue
                 size = self.w * self.h * 3
                 frame = self.decoder.stdout.read(size)
-                if len(frame) < size:       # end of clip: loop
-                    if not drawn and self.position == 0:
-                        raise RuntimeError(f"ffmpeg can't play {self.path}")
-                    if drawn and is_url(self.path):
-                        self.locate()       # maybe an expired link: carry on from here
+                if len(frame) < size:
+                    failures = 0 if drawn else failures + 1
+                    if failures == (5 if is_url(self.path) else 2):
+                        raise RuntimeError(f"Can't play {self.path}")
+                    if is_url(self.path) and self.position < self.length - 1:
+                        self.locate()       # dead or expired link: carry on with a new one
                     else:
-                        self.position = 0.0
+                        self.position = 0.0  # end of the video: loop
                     drawn = 0
                     self.start()
+                    due = time.monotonic()
                     continue
                 self.draw(frame, number)
                 number += 1
