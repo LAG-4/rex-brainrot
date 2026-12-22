@@ -10,9 +10,12 @@ local function run(ctx, args)
   if ctx.block_id == nil then error("Focus a terminal pane first.", 0) end
   local argv = { "python3", program }
   for _, arg in ipairs(args) do argv[#argv + 1] = arg end
-  local r, err = rex.exec(argv, { env = { REX_BLOCK = ctx.block_id }, timeout = 20 })
-  if r == nil then error(err, 0) end
-  if not r.ok then
+  -- Don't wait for it to finish: the server holds the splits it asks for until
+  -- this action returns. Wait just long enough to report a bad feed.
+  local h, err = rex.exec.start(argv, { env = { REX_BLOCK = ctx.block_id }, detach = true })
+  if h == nil then error(err, 0) end
+  local r = h:wait(0.4)
+  if r and not r.ok then
     local why = r.stderr:gsub("%s+$", "")
     error(why ~= "" and why or "brainrot failed", 0)
   end
